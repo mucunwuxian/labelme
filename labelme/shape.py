@@ -13,6 +13,48 @@ import labelme.utils
 # - [opt] Store paths instead of creating new ones at each paint.
 
 
+def _points_key(points) -> bytes:
+    """The coordinates of a list of QPointF, bit for bit."""
+    if not points:
+        return b""
+    return QtGui.QPolygonF(points).data().asstring(16 * len(points))
+
+
+def _exactly_equal(a, b) -> bool:
+    """a == b for attribute values of a Shape, without the two traps of ==:
+    QPointF compares fuzzily (a 1e-13 difference counts as equal) and numpy
+    arrays compare element-wise.
+    """
+    if a is b:
+        return True
+    if isinstance(a, QtCore.QPointF):
+        return isinstance(b, QtCore.QPointF) and a.x() == b.x() and a.y() == b.y()
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return (
+            isinstance(a, np.ndarray)
+            and isinstance(b, np.ndarray)
+            and a.dtype == b.dtype
+            and a.shape == b.shape
+            and bool(np.array_equal(a, b))
+        )
+    if type(a) is list or type(a) is tuple:
+        return (
+            type(a) is type(b)
+            and len(a) == len(b)
+            and all(_exactly_equal(x, y) for x, y in zip(a, b))
+        )
+    if isinstance(a, dict):
+        return (
+            isinstance(b, dict)
+            and a.keys() == b.keys()
+            and all(_exactly_equal(value, b[key]) for key, value in a.items())
+        )
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
 class Shape:
     # Render handles as squares
     P_SQUARE = 0
@@ -114,18 +156,28 @@ class Shape:
     def _scale_point(self, point: QtCore.QPointF) -> QtCore.QPointF:
         return QtCore.QPointF(point.x() * self.scale, point.y() * self.scale)
 
+    # Counts the changes made to the geometry through the methods of this
+    # class. Whatever is derived from the points (the canvas keeps every
+    # shape's bounds to decide what to paint) compares it to tell that it is
+    # out of date, without looking at any coordinate. Code that changes the
+    # geometry must therefore go through these methods or assign a new
+    # `points` list; changing a QPointF or the list in place goes unnoticed.
+    _geometry_version = 0
+
     def setShapeRefined(self, shape_type, points, point_labels, mask=None):
         self._shape_raw = (self.shape_type, self.points, self.point_labels)
         self.shape_type = shape_type
         self.points = points
         self.point_labels = point_labels
         self.mask = mask
+        self._geometry_version += 1
 
     def restoreShapeRaw(self):
         if self._shape_raw is None:
             return
         self.shape_type, self.points, self.point_labels = self._shape_raw
         self._shape_raw = None
+        self._geometry_version += 1
 
     @property
     def shape_type(self):
@@ -147,6 +199,7 @@ class Shape:
         ]:
             raise ValueError(f"Unexpected shape_type: {value}")
         self._shape_type = value
+        self._geometry_version += 1  # bounds depend on the type (circle, mask)
 
     def close(self):
         self._closed = True
@@ -157,6 +210,7 @@ class Shape:
         else:
             self.points.append(point)
             self.point_labels.append(label)
+            self._geometry_version += 1
 
     def canAddPoint(self):
         return self.shape_type in ["polygon", "linestrip"]
@@ -165,12 +219,14 @@ class Shape:
         if self.points:
             if self.point_labels:
                 self.point_labels.pop()
+            self._geometry_version += 1
             return self.points.pop()
         return None
 
     def insertPoint(self, i, point, label=1):
         self.points.insert(i, point)
         self.point_labels.insert(i, label)
+        self._geometry_version += 1
 
     def canRemovePoint(self) -> bool:
         if not self.canAddPoint():
@@ -195,6 +251,7 @@ class Shape:
 
         self.points.pop(i)
         self.point_labels.pop(i)
+        self._geometry_version += 1
 
     def isClosed(self):
         return self._closed
@@ -678,9 +735,11 @@ class Shape:
 
     def moveBy(self, offset):
         self.points = [p + offset for p in self.points]
+        self._geometry_version += 1
 
     def moveVertexBy(self, i, offset):
         self.points[i] = self.points[i] + offset
+        self._geometry_version += 1
 
     def moveEdgeBy(self, edge_index, offset):
         """Move a rectangle edge by offset.
@@ -692,6 +751,7 @@ class Shape:
         if self.shape_type != "rectangle" or len(self.points) != 2:
             return
 
+        self._geometry_version += 1
         p0, p1 = self.points[0], self.points[1]
 
         if edge_index == self.EDGE_TOP:
@@ -729,6 +789,7 @@ class Shape:
         if self.shape_type != "rectangle" or len(self.points) != 2:
             return
 
+        self._geometry_version += 1
         p0, p1 = self.points[0], self.points[1]
 
         if edge_index == self.EDGE_TOP:
@@ -791,7 +852,10 @@ class Shape:
         fields are added); only the containers that editing mutates in place
         are duplicated on top of it.
         """
-        other = copy.copy(self)
+        # What copy.copy(self) does for a plain object, without its detour
+        # through the pickling protocol (3x the time of the two lines).
+        other = object.__new__(type(self))
+        other.__dict__.update(self.__dict__)
         other.points = [QtCore.QPointF(p) for p in self.points]
         other.point_labels = list(self.point_labels)
         other.flags = dict(self.flags) if isinstance(self.flags, dict) else self.flags
@@ -808,6 +872,40 @@ class Shape:
         other._highlightSettings = dict(self._highlightSettings)
         return other
 
+    def pointsKey(self) -> bytes:
+        """The coordinates of the points, bit for bit (see sameStateAs)."""
+        return _points_key(self.points)
+
+    def sameStateAs(self, snapshot, points_key=None, snapshot_points_key=None) -> bool:
+        """Whether a copy() taken now would equal `snapshot`, an earlier copy.
+
+        Every attribute counts, the transient ones included (selected, fill,
+        highlight), so a snapshot that passes can stand in for a new copy.
+        Point coordinates are compared bit for bit; the keys can be passed in
+        when the caller has them (pointsKey()).
+        """
+        if points_key is None:
+            points_key = self.pointsKey()
+        if snapshot_points_key is None:
+            snapshot_points_key = snapshot.pointsKey()
+        if points_key != snapshot_points_key:
+            return False
+        mine, theirs = self.__dict__, snapshot.__dict__
+        if (
+            mine.get("mask") is None
+            and theirs.get("mask") is None
+            and mine.get("_shape_raw") is None
+            and theirs.get("_shape_raw") is None
+        ):
+            # Nothing left that == gets wrong, so one comparison in C does it:
+            # the points are already known to match exactly, and no other
+            # attribute holds points or arrays.
+            try:
+                return bool(mine == theirs)
+            except Exception:
+                return False
+        return _exactly_equal(mine, theirs)
+
     def __len__(self):
         return len(self.points)
 
@@ -816,3 +914,4 @@ class Shape:
 
     def __setitem__(self, key, value):
         self.points[key] = value
+        self._geometry_version += 1

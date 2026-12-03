@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import types
 
-import osam
 from loguru import logger
 from PyQt5 import QtWidgets
 from PyQt5.QtCore import QObject
@@ -33,6 +32,8 @@ class _AiModelDownloadWorker(QRunnable):
 
 
 def download_ai_model(model_name: str, parent: QtWidgets.QWidget) -> bool:
+    import osam  # not at module level: see labelme/_automation/_osam_session.py
+
     model_type = osam.apis.get_model_type_by_name(model_name)
 
     if _is_already_downloaded := model_type.get_size() is not None:

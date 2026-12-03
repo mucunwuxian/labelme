@@ -6,12 +6,12 @@ import os
 import time
 import ctypes
 import ctypes.util
+from typing import TYPE_CHECKING
 from typing import Literal
 
 import cv2
 import imgviz
 import numpy as np
-import osam
 from loguru import logger
 from PyQt5 import QtCore
 from PyQt5 import QtGui
@@ -27,6 +27,9 @@ from labelme.shape import Shape
 
 from .cursor_overlay import CursorOverlayWidget
 from .download import download_ai_model
+
+if TYPE_CHECKING:  # only named in annotations; importing it costs 0.6 s
+    import osam
 
 try:  # macOS cursor hide/unhide (PyObjC)
     from AppKit import NSCursor  # type: ignore
@@ -263,6 +266,9 @@ class Canvas(QtWidgets.QWidget):
     _cursor: QtCore.Qt.CursorShape
     shapes: list[Shape]
     shapesBackups: list[list[Shape]]
+    # id(shape) -> (shape, its snapshot in the latest undo state, points key);
+    # lets storeShapes reuse the snapshot of a shape that did not change.
+    _snapshot_by_shape: dict[int, tuple[Shape, Shape, bytes]] = {}
     movingShape: bool
     selectedShapes: list[Shape]
     selectedShapesCopy: list[Shape]
@@ -304,6 +310,8 @@ class Canvas(QtWidgets.QWidget):
 
     _osam_session_model_name: str = "sam2:latest"
     _osam_session: OsamSession | None
+    # (image id, pixels) handed to the AI session for the displayed image
+    _ai_image: tuple[int | None, np.ndarray] | None = None
 
     def __init__(self, *args, **kwargs):
         self.epsilon = kwargs.pop("epsilon", 10.0)
@@ -318,6 +326,13 @@ class Canvas(QtWidgets.QWidget):
         self._drag_bounds_cache = None
         self._drag_bounds_transform = None
         self._drag_moving_shapes = frozenset()
+        # Image bounds of every shape in paint order, kept between paints so
+        # that finding the shapes near a rect is one array comparison instead
+        # of a walk over every shape (see _paintOrderBounds).
+        self._cull_bounds: np.ndarray | None = None
+        self._cull_always: np.ndarray | None = None
+        self._cull_versions: list[int] = []
+        self._cull_lists: list[list] = []
         # Per-image scale for the parallel-line magnet's margin: 1.0 uses the
         # distance from the config as-is, 0.5 halves it, 2.0 doubles it.
         self._parallel_line_margin_ratio = 1.0
@@ -467,6 +482,10 @@ class Canvas(QtWidgets.QWidget):
         self._scroll_flush_timer = QtCore.QTimer(self)
         self._scroll_flush_timer.setSingleShot(True)
         self._scroll_flush_timer.timeout.connect(self._flushPendingScroll)
+        self._cull_verify_timer = QtCore.QTimer(self)
+        self._cull_verify_timer.setSingleShot(True)
+        self._cull_verify_timer.setInterval(self._CULL_VERIFY_MS)
+        self._cull_verify_timer.timeout.connect(self._verifyPaintOrderBounds)
 
     def _updateCursorOverlay(self):
         """Update the cursor overlay widget based on current state."""
@@ -729,8 +748,13 @@ class Canvas(QtWidgets.QWidget):
             return
         # Reuse the cached pixels instead of converting the page a second
         # time. The copy keeps the inference input independent of the Qt
-        # buffer, and is negligible next to the model run.
-        image: np.ndarray = np.array(self._img_arr_cache, copy=True)
+        # buffer; it is made once per image, not on every click (33 MB for a
+        # 4K page), and goes away with the image.
+        kept = self._ai_image
+        if kept is None or kept[0] != self._pixmap_hash:
+            kept = (self._pixmap_hash, np.array(self._img_arr_cache, copy=True))
+            self._ai_image = kept
+        image: np.ndarray = kept[1]
         response: osam.types.GenerateResponse = self._get_osam_session().run(
             image=imgviz.asrgb(image),
             image_id=str(self._pixmap_hash),
@@ -744,13 +768,55 @@ class Canvas(QtWidgets.QWidget):
         )
 
     def storeShapes(self):
+        """Push the current state of every shape onto the undo stack.
+
+        An edit changes one shape or a few, so copying all of them each time
+        (4000 shapes: ~110 ms on every mouse release) is mostly wasted. A
+        shape whose state still equals the snapshot taken of it last time
+        gets that snapshot again; only the others are copied. The comparison
+        looks at the actual data, every attribute, so an in-place change (a
+        QPointF moved with setX) cannot be missed.
+
+        Snapshots are therefore shared between undo steps and must never be
+        modified or handed out as live shapes - see _adoptSnapshots.
+        """
+        previous = self._snapshot_by_shape
+        current = {}
         shapesBackup = []
         for shape in self.shapes:
-            shapesBackup.append(shape.copy())
+            key = shape.pointsKey()
+            entry = previous.get(id(shape))
+            if (
+                entry is not None
+                and entry[0] is shape
+                and shape.sameStateAs(entry[1], key, entry[2])
+            ):
+                snapshot = entry[1]
+            else:
+                snapshot = shape.copy()
+            current[id(shape)] = (shape, snapshot, key)
+            shapesBackup.append(snapshot)
+        self._snapshot_by_shape = current
         if len(self.shapesBackups) > self.num_backups:
             self.shapesBackups = self.shapesBackups[-self.num_backups - 1 :]
         self.shapesBackups.append(shapesBackup)
         self.shapesRedoStack.clear()
+
+    def _adoptSnapshots(self, snapshots):
+        """Live shapes for an undo / redo state.
+
+        The snapshots stay untouched: storeShapes shares them between undo
+        steps, so editing one would rewrite history. The copies are
+        remembered as matching their snapshot, which lets the storeShapes
+        that follows (via loadShapes) put the same snapshots back.
+        """
+        shapes = []
+        self._snapshot_by_shape = {}
+        for snapshot in snapshots:
+            shape = snapshot.copy()
+            self._snapshot_by_shape[id(shape)] = (shape, snapshot, shape.pointsKey())
+            shapes.append(shape)
+        return shapes
 
     @property
     def isShapeRestorable(self):
@@ -794,7 +860,7 @@ class Canvas(QtWidgets.QWidget):
         # The application will eventually call Canvas.loadShapes which will
         # push this right back onto the stack.
         shapesBackup = self.shapesBackups.pop()
-        self.shapes = shapesBackup
+        self.shapes = self._adoptSnapshots(shapesBackup)
         # Deselect before sorting: the hover order puts selected shapes first,
         # so sorting with stale flags leaves a wrong order behind.
         self.selectedShapes = []
@@ -809,7 +875,7 @@ class Canvas(QtWidgets.QWidget):
         if not self.isShapeRedoable:
             return
         shapesRedo = self.shapesRedoStack.pop()
-        self.shapes = shapesRedo
+        self.shapes = self._adoptSnapshots(shapesRedo)
         # Deselect before sorting: the hover order puts selected shapes first,
         # so sorting with stale flags leaves a wrong order behind.
         self.selectedShapes = []
@@ -1393,24 +1459,30 @@ class Canvas(QtWidgets.QWidget):
             max(self.epsilon * 4.0, Shape.point_object_size * 1.5)
             / max(self.scale, 1e-9)
         )
+        # Cheap rejection first: everything below (vertex, edge, edge
+        # midpoint and interior tests) only reports a hit within
+        # hover_margin of the shape's own bounds, so shapes further away
+        # need no per-vertex work at all. The bounds of all shapes are at
+        # hand (see _paintOrderBounds), so the shapes within reach are
+        # picked with one comparison instead of measuring each in turn.
+        hover_near = self._shapesNearPoint(pos, hover_margin)
         for shape in _hover_iter:
             if not self.isVisible(shape):
                 continue
-            # Cheap rejection first: everything below (vertex, edge, edge
-            # midpoint and interior tests) only reports a hit within
-            # hover_margin of the shape's own bounds, so shapes further away
-            # need no per-vertex work at all. Bounds come straight from the
-            # points, nothing is cached, so this cannot go stale.
-            bounds = self._shapeImageBounds(shape)
-            if bounds is not None:
-                min_x, min_y, max_x, max_y = bounds
-                if (
-                    pos.x() < min_x - hover_margin
-                    or pos.x() > max_x + hover_margin
-                    or pos.y() < min_y - hover_margin
-                    or pos.y() > max_y + hover_margin
-                ):
+            if hover_near is not None:
+                if id(shape) not in hover_near:
                     continue
+            else:
+                bounds = self._shapeImageBounds(shape)
+                if bounds is not None:
+                    min_x, min_y, max_x, max_y = bounds
+                    if (
+                        pos.x() < min_x - hover_margin
+                        or pos.x() > max_x + hover_margin
+                        or pos.y() < min_y - hover_margin
+                        or pos.y() > max_y + hover_margin
+                    ):
+                        continue
             # Look for a nearby vertex to highlight. If that fails,
             # check if we happen to be inside a shape.
             index = shape.nearestVertex(pos, self.epsilon)
@@ -1601,6 +1673,7 @@ class Canvas(QtWidgets.QWidget):
         return True
 
     def mousePressEvent(self, a0: QtGui.QMouseEvent) -> None:
+        self.endZoomPreview()  # work on the exact picture
         self._mouse_pressed = True
         # Hide hover label on click
         self._hover_label_ready = False
@@ -2114,6 +2187,8 @@ class Canvas(QtWidgets.QWidget):
         requested = list(shapes)
         previous = list(self.selectedShapes)
         watched = set(previous) | set(requested)
+        # A zoom preview shows the shapes as they were selected before.
+        self._zoom_preview_layer = None
         flags_before = {shape: shape.selected for shape in watched}
 
         self.setHiding(bool(requested))
@@ -4089,6 +4164,151 @@ class Canvas(QtWidgets.QWidget):
             or y > bounds[3] + reach
         )
 
+    # How long after the last paint the kept bounds are checked against the
+    # shapes themselves (see _verifyPaintOrderBounds).
+    _CULL_VERIFY_MS = 300
+
+    def _shapeBoundsRows(self, shapes) -> tuple[np.ndarray, np.ndarray]:
+        """Image bounds of `shapes`: one (min_x, min_y, max_x, max_y) row each,
+        NaN for a shape without points, and a flag per shape telling that
+        painting never culls it (mask or no points, as _shapeIntersectsRect)."""
+        nan = math.nan
+        rows = []
+        always = []
+        for shape in shapes:
+            bounds = self._shapeImageBounds(shape)
+            if bounds is None:
+                rows.append((nan, nan, nan, nan))
+                always.append(True)
+            else:
+                rows.append(bounds)
+                always.append(shape.shape_type == "mask")
+        return (
+            np.array(rows, dtype=np.float64).reshape(-1, 4),
+            np.array(always, dtype=bool),
+        )
+
+    def _paintOrderBounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """Image bounds of every shape in _shapes_paint_order, up to date.
+
+        The rows are kept between paints. Nothing has to announce a geometry
+        change: each row remembers the shape's geometry version and points
+        list it was computed from (see Shape._geometry_version), both are
+        compared on every call, and only the rows that no longer match are
+        computed again.
+        """
+        order = self._shapes_paint_order
+        versions = [shape._geometry_version for shape in order]
+        lists = [shape.points for shape in order]
+        bounds, always = self._cull_bounds, self._cull_always
+        if (
+            bounds is not None
+            and always is not None
+            and versions == self._cull_versions
+            and lists == self._cull_lists
+        ):
+            return bounds, always
+        count = len(order)
+        if bounds is None or always is None or len(self._cull_versions) != count:
+            bounds, always = self._shapeBoundsRows(order)
+        else:
+            old_versions, old_lists = self._cull_versions, self._cull_lists
+            changed = [
+                i
+                for i in range(count)
+                if versions[i] != old_versions[i] or lists[i] is not old_lists[i]
+            ]
+            if changed:
+                rows, flags = self._shapeBoundsRows([order[i] for i in changed])
+                bounds[changed] = rows
+                always[changed] = flags
+        self._cull_bounds, self._cull_always = bounds, always
+        self._cull_versions, self._cull_lists = versions, lists
+        return bounds, always
+
+    def _shapesNearPoint(self, pos, margin: float) -> set[int] | None:
+        """ids of the shapes whose bounds, grown by `margin` (image units),
+        contain `pos`, plus those without points. None when the kept bounds
+        do not cover the hover order, so the caller tests shape by shape.
+        """
+        order = self._shapes_paint_order
+        if len(order) != len(self._shapes_hover_order):
+            return None
+        bounds, _always = self._paintOrderBounds()
+        x, y = pos.x(), pos.y()
+        with np.errstate(invalid="ignore"):
+            away = (
+                (x < bounds[:, 0] - margin)
+                | (x > bounds[:, 2] + margin)
+                | (y < bounds[:, 1] - margin)
+                | (y > bounds[:, 3] + margin)
+            )
+        return {id(order[i]) for i in np.nonzero(~away)[0].tolist()}
+
+    def _dropPaintOrderBounds(self) -> None:
+        self._cull_bounds = None
+        self._cull_always = None
+        self._cull_versions = []
+        self._cull_lists = []
+
+    def _verifyPaintOrderBounds(self) -> None:
+        """Compare the kept bounds with the shapes, some time after a paint.
+
+        The kept rows follow every change made through Shape's methods. A
+        QPointF or a points list modified in place would not be noticed and
+        its shape could then be left out of a repaint. Nothing in labelme
+        does that, but if it ever happens the damage is a wrong frame until
+        the canvas next comes to rest, not a shape that stays missing.
+        """
+        bounds, always = self._cull_bounds, self._cull_always
+        order = self._shapes_paint_order
+        if bounds is None or always is None or len(bounds) != len(order):
+            return
+        fresh_bounds, fresh_always = self._shapeBoundsRows(order)
+        if np.array_equal(fresh_bounds, bounds, equal_nan=True) and np.array_equal(
+            fresh_always, always
+        ):
+            return
+        logger.warning(
+            "shape geometry changed without Shape._geometry_version; repainting"
+        )
+        self._dropPaintOrderBounds()
+        self.update()
+
+    @staticmethod
+    def _maxShapeDrawMargin() -> float:
+        """The largest value _shapeDrawMargin can return for any shape."""
+        handle = max(
+            float(Shape.point_object_size) * 1.5,
+            float(Shape.point_size) * 3.0,
+            float(Shape.point_size),
+        )
+        return handle / 2.0 + float(Shape.PEN_WIDTH) / 2.0 + Canvas._PAINT_MARGIN_SLACK
+
+    def _cullCandidates(self, cull_rect: QtCore.QRectF, transform) -> list[bool]:
+        """For each shape in paint order: can it possibly paint in cull_rect?
+
+        A superset of what _shapeIntersectsRect accepts (the rect is widened
+        by the largest draw margin plus a pixel for rounding), so the exact
+        test still decides and the same shapes get painted - it just runs on
+        the few shapes near the rect instead of on all of them.
+        """
+        bounds, always = self._paintOrderBounds()
+        offset_x, offset_y, s = transform
+        reach = self._maxShapeDrawMargin() + 1.0
+        left = (cull_rect.left() - reach) / s - offset_x
+        top = (cull_rect.top() - reach) / s - offset_y
+        right = (cull_rect.right() + reach) / s - offset_x
+        bottom = (cull_rect.bottom() + reach) / s - offset_y
+        with np.errstate(invalid="ignore"):
+            near = (
+                (bounds[:, 2] >= left)
+                & (bounds[:, 0] <= right)
+                & (bounds[:, 3] >= top)
+                & (bounds[:, 1] <= bottom)
+            )
+        return (near | always).tolist()
+
     def _shapeIntersectsRect(
         self, shape, cull_rect: QtCore.QRectF, cull_region=None, transform=None
     ) -> bool:
@@ -4227,20 +4447,13 @@ class Canvas(QtWidgets.QWidget):
         # Resolved once for the whole pass: the culling test runs per shape.
         offset = self.offsetToCenter()
         transform = (offset.x(), offset.y(), self.scale)
-        selected_shapes = []
-        for shape in self._shapes_paint_order:
-            if (shape.selected or not self._hideBackround) and self.isVisible(shape):
-                shape.fill = shape.selected or shape == self.hShape
-                if shape.selected:
-                    selected_shapes.append(shape)
-                elif self._shapeIntersectsRect(
-                    shape, cull_rect, cull_region, transform
-                ):
-                    shape.paint(p)
-        # Draw selected shapes last so they appear on top
-        for shape in selected_shapes:
-            if self._shapeIntersectsRect(shape, cull_rect, cull_region, transform):
-                shape.paint(p)
+        self._cull_verify_timer.start()
+        if self._zoom_preview_active:
+            self._paintZoomPreview(p, transform)
+        else:
+            started = time.perf_counter()
+            self._paintShapes(p, cull_rect, cull_region, transform)
+            self._noteShapesPaintTime(cull_rect, time.perf_counter() - started)
         if self.current:
             self.current.paint(p)
             # Don't paint preview line for magic wand or near start point
@@ -4434,6 +4647,232 @@ class Canvas(QtWidgets.QWidget):
 
         # Ensure cursor overlay stays on top after canvas repaint
         self._cursor_overlay.raise_()
+
+    def _paintShapes(self, p, cull_rect, cull_region, transform) -> None:
+        """Paint the shapes that can show inside cull_rect (widget coords)."""
+        selected_shapes = []
+        # The exact test below costs a few microseconds per shape, which adds
+        # up to most of a small repaint with thousands of shapes. Rule out
+        # the ones nowhere near the rect first, all at once.
+        near = self._cullCandidates(cull_rect, transform) if self.scale > 0 else None
+        for index, shape in enumerate(self._shapes_paint_order):
+            if (shape.selected or not self._hideBackround) and self.isVisible(shape):
+                shape.fill = shape.selected or shape == self.hShape
+                if shape.selected:
+                    selected_shapes.append(shape)
+                elif (near is None or near[index]) and self._shapeIntersectsRect(
+                    shape, cull_rect, cull_region, transform
+                ):
+                    shape.paint(p)
+        # Draw selected shapes last so they appear on top
+        for shape in selected_shapes:
+            if self._shapeIntersectsRect(shape, cull_rect, cull_region, transform):
+                shape.paint(p)
+
+    # ---- zoom gesture preview -------------------------------------------
+    #
+    # A zoom step changes where every shape lands, so the whole view has to
+    # be painted again: with thousands of shapes in view that is most of a
+    # second per step, and a pinch delivers dozens of steps. While a zoom
+    # gesture is in progress the shapes are therefore painted once into a
+    # picture, and the following steps show that picture stretched to the
+    # new zoom. The image itself and everything drawn on top of the shapes
+    # (the shape being created, guides, the hover label) are painted exactly
+    # at every step, as always.
+    #
+    # The exact picture is back as soon as the gesture ends (a pinch says
+    # so; otherwise it is _ZOOM_PREVIEW_SETTLE_MS after the last step) and
+    # on a mouse press, a key or a scroll. A change that reaches the shapes
+    # some other way in mid-gesture (an undo or a delete from the menu, a
+    # click in the label list) makes the next step paint a new picture. So
+    # the stretched picture is only ever seen while the zoom is moving, and
+    # only when painting exactly could not keep up.
+
+    #: False paints every shape at every zoom step again (no preview).
+    _ZOOM_PREVIEW = True
+    #: Whether single clicks of a notched mouse wheel start a preview too.
+    #: A preview costs one extra repaint (the exact picture at the end), so
+    #: it pays off from the third step of a gesture on and costs a repaint
+    #: more than before when the wheel is moved by one click only. A pinch
+    #: or a trackpad scroll is a stream of steps; a wheel click often is not.
+    _ZOOM_PREVIEW_NOTCHED_WHEEL = False
+    #: The preview is used only while painting the shapes in view takes
+    #: longer than this; when the exact picture keeps up, it is what is shown.
+    _ZOOM_PREVIEW_MIN_PAINT_MS = 40.0
+    #: The exact picture comes back this long after the last zoom step.
+    _ZOOM_PREVIEW_SETTLE_MS = 150
+    #: A picture is replaced by a new one once it would be magnified more
+    #: than this (zooming in)...
+    _ZOOM_PREVIEW_MAX_STRETCH = 2.0
+    #: ...or once it covers less than this share of the view (zooming out).
+    _ZOOM_PREVIEW_MIN_COVER = 0.6
+    #: When zooming out, the picture is painted this much larger than the
+    #: view on each side, so that it lasts for a few steps.
+    _ZOOM_PREVIEW_MARGIN = 0.25
+
+    _ZOOM_PREVIEW_MODIFIER_KEYS = frozenset(
+        (Qt.Key_Control, Qt.Key_Meta, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_AltGr)
+    )
+
+    _zoom_preview_active = False
+    # Whether the input event being handled belongs to a stream of zoom
+    # steps (pinch, trackpad) rather than being one click of a wheel.
+    _zoom_input_continuous = False
+    # (picture, the image rect it covers, the scale it was painted at)
+    _zoom_preview_layer: tuple[QtGui.QPixmap, QtCore.QRectF, float] | None = None
+    _zoom_preview_from_scale = 0.0
+    _zoom_preview_timer: QtCore.QTimer | None = None
+    _zoom_step_unpainted = False  # a zoom step whose frame is still to come
+    # How long painting the shapes of (nearly) the whole view last took.
+    _shapes_paint_ms = 0.0
+    _zoom_preview_captures = 0
+
+    def beginZoomStep(self) -> None:
+        """The scale is about to change as one step of a zoom gesture.
+
+        Called by the owner for a pinch or ctrl + wheel step, before it sets
+        the new scale. Zoom changes made any other way (buttons, fit, a new
+        page) do not call this and are painted exactly at once. So is a
+        step that is a single click of a notched wheel, unless a preview is
+        already running (see _ZOOM_PREVIEW_NOTCHED_WHEEL).
+        """
+        if not self._ZOOM_PREVIEW or self.pixmap is None or self.pixmap.isNull():
+            return
+        if not self._zoom_preview_active:
+            if not (self._zoom_input_continuous or self._ZOOM_PREVIEW_NOTCHED_WHEEL):
+                return  # one click of a wheel: painted exactly, as ever
+            if self._shapes_paint_ms < self._ZOOM_PREVIEW_MIN_PAINT_MS:
+                return  # painting exactly keeps up
+            if self._mouse_pressed:
+                return  # a drag in progress must stay visible as it moves
+            self._zoom_preview_active = True
+            self._zoom_preview_layer = None
+            self._zoom_preview_from_scale = self.scale
+        if self._zoom_preview_timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._ZOOM_PREVIEW_SETTLE_MS)
+            timer.timeout.connect(self.endZoomPreview)
+            self._zoom_preview_timer = timer
+        self._zoom_preview_timer.start()
+        self._zoom_step_unpainted = True
+
+    def endZoomPreview(self) -> None:
+        """Back to the exact picture, now."""
+        if self._zoom_preview_timer is not None:
+            self._zoom_preview_timer.stop()
+        if not self._zoom_preview_active:
+            return
+        self._dropZoomPreview()
+        self.update()
+
+    def _dropZoomPreview(self) -> None:
+        self._zoom_preview_active = False
+        self._zoom_preview_layer = None
+
+    def _endZoomPreviewForKey(self, a0) -> None:
+        # The ctrl / cmd held down for the zoom itself is not other input,
+        # and where held keys repeat it would end every step's preview.
+        if a0.key() not in self._ZOOM_PREVIEW_MODIFIER_KEYS:
+            self.endZoomPreview()
+
+    def _noteShapesPaintTime(self, cull_rect, seconds: float) -> None:
+        visible = self.visibleRegion().boundingRect()
+        if (
+            cull_rect.width() * cull_rect.height()
+            >= 0.8 * visible.width() * visible.height()
+        ):
+            self._shapes_paint_ms = seconds * 1000.0
+
+    def _paintZoomPreview(self, p, transform) -> None:
+        """Instead of the shapes: the picture of them, stretched to the
+        current zoom. `p` maps a point q of the image to (q + offset) * scale
+        on the widget, as it does for the shapes."""
+        offset_x, offset_y, scale = transform
+        visible = QtCore.QRectF(self.visibleRegion().boundingRect())
+        if visible.isEmpty() or scale <= 0:
+            return
+        layer = self._zoom_preview_layer
+        if layer is not None:
+            _pixmap, covered, layer_scale = layer
+            view = QtCore.QRectF(
+                visible.x() / scale - offset_x,
+                visible.y() / scale - offset_y,
+                visible.width() / scale,
+                visible.height() / scale,
+            )
+            seen = covered.intersected(view)
+            cover = (seen.width() * seen.height()) / (view.width() * view.height())
+            if (
+                scale > layer_scale * self._ZOOM_PREVIEW_MAX_STRETCH
+                or cover < self._ZOOM_PREVIEW_MIN_COVER
+            ):
+                layer = None
+        captured = layer is None
+        if captured:
+            layer = self._captureZoomPreview(visible, transform)
+            self._zoom_preview_layer = layer
+        pixmap, covered, _layer_scale = layer
+        p.drawPixmap(
+            QtCore.QRectF(
+                covered.x() * scale,
+                covered.y() * scale,
+                covered.width() * scale,
+                covered.height() * scale,
+            ),
+            pixmap,
+            QtCore.QRectF(0, 0, pixmap.width(), pixmap.height()),
+        )
+        # The quiet time counts from when a step was shown, not from when it
+        # was asked for: painting a new picture can take longer than the
+        # settle time, and the steps that queued up meanwhile come next.
+        # Other repaints (hover, a blinking guide) do not put it off.
+        if (self._zoom_step_unpainted or captured) and (
+            self._zoom_preview_timer is not None
+        ):
+            self._zoom_step_unpainted = False
+            self._zoom_preview_timer.start()
+
+    def _captureZoomPreview(self, visible: QtCore.QRectF, transform):
+        """Paint the shapes in view (and, when zooming out, around it) into
+        a transparent picture. Costs what painting them on the widget does."""
+        offset_x, offset_y, scale = transform
+        previous = self._zoom_preview_layer
+        was = previous[2] if previous is not None else self._zoom_preview_from_scale
+        rect = visible
+        if scale < was:  # zooming out: more comes into view with every step
+            margin_x = visible.width() * self._ZOOM_PREVIEW_MARGIN
+            margin_y = visible.height() * self._ZOOM_PREVIEW_MARGIN
+            rect = visible.adjusted(-margin_x, -margin_y, margin_x, margin_y)
+        rect = rect.intersected(QtCore.QRectF(self.rect())).toAlignedRect()
+        dpr = self.devicePixelRatioF()
+        pixmap = QtGui.QPixmap(
+            max(1, int(math.ceil(rect.width() * dpr))),
+            max(1, int(math.ceil(rect.height() * dpr))),
+        )
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.HighQualityAntialiasing)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        # the same mapping paintEvent gives the shapes, moved to the picture
+        painter.translate(-rect.x(), -rect.y())
+        painter.scale(scale, scale)
+        painter.translate(QPointF(offset_x, offset_y))
+        painter.scale(1 / scale, 1 / scale)
+        started = time.perf_counter()
+        self._paintShapes(painter, QtCore.QRectF(rect), None, transform)
+        painter.end()
+        self._shapes_paint_ms = (time.perf_counter() - started) * 1000.0
+        self._zoom_preview_captures += 1
+        covered = QtCore.QRectF(
+            rect.x() / scale - offset_x,
+            rect.y() / scale - offset_y,
+            rect.width() / scale,
+            rect.height() / scale,
+        )
+        return pixmap, covered, scale
 
     def _onHoverLabelTimeout(self):
         """Called after hover delay; mark label as ready and repaint."""
@@ -5093,8 +5532,22 @@ class Canvas(QtWidgets.QWidget):
         if Qt.ControlModifier == int(mods):
             # with Ctrl/Command key
             # zoom
-            self.zoomRequest.emit(delta.y(), a0.posF())
+            # A trackpad (or any wheel without notches) sends a stream of
+            # small steps: scroll phases, pixel deltas, or angles that are
+            # not whole clicks. See beginZoomStep.
+            self._zoom_input_continuous = (
+                a0.phase() != Qt.NoScrollPhase
+                or not a0.pixelDelta().isNull()
+                or delta.y() % 120 != 0
+            )
+            try:
+                self.zoomRequest.emit(delta.y(), a0.posF())
+            finally:
+                self._zoom_input_continuous = False
         else:
+            # Scrolling is not zooming: it moves the exact picture, which
+            # costs only the strip that comes into view.
+            self.endZoomPreview()
             self._pending_scroll += delta
             elapsed = time.monotonic() - self._last_scroll_time
             if elapsed >= self._SCROLL_COALESCE_INTERVAL:
@@ -5119,8 +5572,13 @@ class Canvas(QtWidgets.QWidget):
 
     def event(self, a0: QtCore.QEvent) -> bool:
         """Handle gesture events for pinch-to-zoom on Mac trackpad."""
-        if a0.type() == QtCore.QEvent.Gesture:
+        kind = a0.type()
+        if kind == QtCore.QEvent.Gesture:
             return self._gestureEvent(a0)
+        if kind == QtCore.QEvent.ShortcutOverride:
+            # Sent for every key before it is looked up as a shortcut; a key
+            # that triggers a menu action never arrives in keyPressEvent.
+            self._endZoomPreviewForKey(a0)
         return super().event(a0)
 
     def _gestureEvent(self, a0: QtGui.QGestureEvent) -> bool:
@@ -5131,7 +5589,13 @@ class Canvas(QtWidgets.QWidget):
                 # scaleFactor is relative to previous state (>1 = zoom in, <1 = zoom out)
                 scale_factor = pinch.scaleFactor()
                 center = pinch.centerPoint()
-                self.pinchZoomRequest.emit(scale_factor, center)
+                self._zoom_input_continuous = True
+                try:
+                    self.pinchZoomRequest.emit(scale_factor, center)
+                finally:
+                    self._zoom_input_continuous = False
+            elif pinch.state() in (Qt.GestureFinished, Qt.GestureCanceled):
+                self.endZoomPreview()  # the fingers are off: exact picture
             return True
         return False
 
@@ -5142,6 +5606,7 @@ class Canvas(QtWidgets.QWidget):
             self.movingShape = True
 
     def keyPressEvent(self, a0: QtGui.QKeyEvent) -> None:
+        self._endZoomPreviewForKey(a0)  # what the key does must be seen at once
         modifiers = a0.modifiers()
         key = a0.key()
         if self.drawing():
@@ -5233,6 +5698,7 @@ class Canvas(QtWidgets.QWidget):
 
     def loadPixmap(self, pixmap, clear_shapes=True):
         self.endDragBoundsCache()
+        self._dropZoomPreview()
         self.pixmap = pixmap
         # The image array / hash / grayscale caches are only needed by the
         # magnets, the pixel readout and the AI session. Building them here
@@ -5244,6 +5710,7 @@ class Canvas(QtWidgets.QWidget):
         self._img_arr_cache = None
         self._img_arr_image = None
         self._grayscale_cache = None
+        self._ai_image = None
         if clear_shapes:
             self.shapes = []
             self._shapes_paint_order = []
@@ -5278,35 +5745,42 @@ class Canvas(QtWidgets.QWidget):
         # used to invoke it 4x per shape. Compute each area exactly once,
         # straight from the points (identical values, no path build).
         self.endDragBoundsCache()
+        # A zoom preview shows the shapes as they were: paint a new picture.
+        self._zoom_preview_layer = None
         self._area_order_dirty = False
         self._area_dirty_shapes = {}
-        areas: dict[int, float] = {}
-        for s in self.shapes:
-            bounds = self._shapeImageBounds(s)
-            if bounds is None:
-                areas[id(s)] = 0.0
-            else:
-                min_x, min_y, max_x, max_y = bounds
-                areas[id(s)] = (max_x - min_x) * (max_y - min_y)
-        # Paint order: largest first, points on top (drawn last)
+        shapes = self.shapes
+        count = len(shapes)
         previous_paint_order = self._shapes_paint_order
-        self._shapes_paint_order = sorted(
-            self.shapes,
-            key=lambda s: (
-                1 if s.shape_type == "point" else 0,
-                -areas[id(s)],
-            ),
-        )
+        # Every shape is measured afresh here, not taken from the bounds kept
+        # for painting: a re-sort is the point where a shape changed in any
+        # way at all - including behind Shape's back - is picked up again.
+        bounds, always = self._shapeBoundsRows(shapes)
+        # (max_x - min_x) * (max_y - min_y); 0.0 for a shape without points
+        areas = (bounds[:, 2] - bounds[:, 0]) * (bounds[:, 3] - bounds[:, 1])
+        areas[np.isnan(bounds[:, 0])] = 0.0
+        area_of = areas.tolist()
+        is_point = [s.shape_type == "point" for s in shapes]
+        # Paint order: largest first, points on top (drawn last)
+        paint_keys = [
+            (1 if point else 0, -area) for point, area in zip(is_point, area_of)
+        ]
+        paint_index = sorted(range(count), key=paint_keys.__getitem__)
+        self._shapes_paint_order = [shapes[i] for i in paint_index]
         # Hover order without the selection key: smallest first, points first.
         # Stably partitioning this by "selected" reproduces the full sort, so
         # a selection change does not have to recompute any area.
-        self._shapes_area_order = sorted(
-            self.shapes,
-            key=lambda s: (
-                0 if s.shape_type == "point" else 1,
-                areas[id(s)],
-            ),
-        )
+        area_keys = [
+            (0 if point else 1, area) for point, area in zip(is_point, area_of)
+        ]
+        self._shapes_area_order = [
+            shapes[i] for i in sorted(range(count), key=area_keys.__getitem__)
+        ]
+        # Hand the fresh bounds over to painting, in the new paint order.
+        paint_rows = np.array(paint_index, dtype=np.intp)
+        self._cull_bounds, self._cull_always = bounds[paint_rows], always[paint_rows]
+        self._cull_versions = [s._geometry_version for s in self._shapes_paint_order]
+        self._cull_lists = [s.points for s in self._shapes_paint_order]
         self.updateSelectionOrder()
         # Resizing a shape can change how it stacks against other shapes, and
         # those pixels are outside whatever region the caller is about to
@@ -5540,6 +6014,7 @@ class Canvas(QtWidgets.QWidget):
         if self.visible.get(shape, True) == value and shape in self.visible:
             return
         self.visible[shape] = value
+        self._zoom_preview_layer = None  # a zoom preview shows it as it was
         self.update()
 
     def overrideCursor(self, cursor):
@@ -5667,6 +6142,7 @@ class Canvas(QtWidgets.QWidget):
 
     def resetState(self):
         self.endDragBoundsCache()
+        self._dropZoomPreview()
         self._close_mw_panel()
         self._mw_active = False
         self._mw_contour = None
@@ -5676,6 +6152,7 @@ class Canvas(QtWidgets.QWidget):
         self._pixmap_hash = None
         self._img_arr_cache: np.ndarray | None = None
         self._img_arr_image = None  # keeps _img_arr_cache's buffer alive
+        self._ai_image = None
         self._grayscale_cache: np.ndarray | None = None
         self._img_arr_ready = True  # empty pixmap: nothing to build
         self._grayscale_ready = True
@@ -5687,6 +6164,7 @@ class Canvas(QtWidgets.QWidget):
         self._area_dirty_shapes = {}
         self.shapesBackups = []
         self.shapesRedoStack = []
+        self._snapshot_by_shape = {}
         self._undone_points = []
         self.movingShape = False
         self.selectedShapes = []

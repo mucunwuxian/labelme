@@ -1,12 +1,20 @@
 def shape_render_snapshot(shapes) -> tuple:
     """Immutable snapshot of exactly the Shape attributes the minimap docks
-    (NavigatorWidget / UpdateDistributionWidget) read while painting.
+    (NavigatorWidget / UpdateDistributionWidget) draw.
 
-    Compared on every paint to decide whether the cached shape layer is
-    still valid. This deliberately avoids external revision counters or
+    The docks paint from this snapshot, not from the Shape objects, and keep
+    it as the key of their cached scene. So the cache cannot disagree with
+    what was drawn, and one snapshot can be handed to both docks. It is
+    compared against a fresh one to decide whether the cached scene is still
+    valid. This deliberately avoids external revision counters or
     invalidation hooks in shape-mutation paths: an in-place change of any
     drawn attribute (including QPointF coordinates inside the same list
     object) always produces a different snapshot.
+
+    Each entry is (shape_type, ((x, y), ...), line colour, closed, modified):
+    the line colour as its 64-bit RGBA value (QColor.rgba64(), which
+    reproduces the colour exactly; None when the shape has none) and
+    `modified` as whether modified_at is set.
 
     Order matters (kept as-is: painting order affects overlaps). Attributes
     the docks do not draw (selected, label, mask, ...) are intentionally
@@ -19,7 +27,7 @@ def shape_render_snapshot(shapes) -> tuple:
             (
                 s.shape_type,
                 tuple((p.x(), p.y()) for p in s.points),
-                line_color.rgba() if line_color is not None else None,
+                int(line_color.rgba64()) if line_color is not None else None,
                 bool(getattr(s, "_closed", False)),
                 bool(getattr(s, "modified_at", None)),
             )

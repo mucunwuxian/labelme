@@ -22,7 +22,6 @@ import locale
 
 import imgviz
 import numpy as np
-import osam
 from loguru import logger
 from numpy.typing import NDArray
 from PyQt5 import QtCore
@@ -55,6 +54,7 @@ from labelme.widgets import ToolBar
 from labelme.widgets import UniqueLabelQListWidget
 from labelme.widgets import ZoomWidget
 from labelme.widgets import download_ai_model
+from labelme.widgets._shape_render_snapshot import shape_render_snapshot
 
 from . import utils
 
@@ -72,24 +72,38 @@ if hasattr(QtCore.Qt, "AA_UseHighDpiPixmaps"):
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
 
 
-# Use matplotlib's tab20 colormap for label colors
-# Exclude gray (14,15) for better visibility
-# Reorder: dark colors first, then light colors
-import matplotlib.pyplot as plt
-_tab20_cmap = plt.cm.get_cmap("tab20")
-# Keep: blue(0,1), orange(2,3), green(4,5), red(6,7), purple(8,9), brown(10,11), pink(12,13), olive(16,17), cyan(18,19)
-_keep_dark = [0, 2, 4, 6, 8, 10, 12, 16, 18]
-_keep_light = [1, 3, 5, 7, 9, 11, 13, 17, 19]
-_dark_colors = [_tab20_cmap(i / 20)[:3] for i in _keep_dark]
-_light_colors = [_tab20_cmap(i / 20)[:3] for i in _keep_light]
+# Label colors: matplotlib's tab20 colormap without gray (14, 15), the dark
+# colors first and then the light ones:
+#   blue, orange, green, red, purple, brown, pink, olive, cyan
+# with dark red replaced by #b7282e and dark brown by #556B2F.
+# The values are written out so that starting labelme does not import
+# matplotlib.pyplot (about half a second) for 18 colors;
+# tests/labelme_tests/test_label_colormap.py checks them against tab20.
 LABEL_COLORMAP: NDArray[np.uint8] = np.array(
-    _dark_colors + _light_colors, dtype=np.float32
-) * 255
-LABEL_COLORMAP = LABEL_COLORMAP.astype(np.uint8)
-# Replace dark red with custom red #b7282e
-LABEL_COLORMAP[3] = [183, 40, 46]  # dark red position (index 6 in tab20 -> position 3 in dark colors)
-# Replace dark brown with custom color #556B2F
-LABEL_COLORMAP[5] = [85, 107, 47]  # dark brown position (index 10 in tab20 -> position 5 in dark colors)
+    [
+        # dark
+        [31, 119, 180],
+        [255, 127, 14],
+        [44, 160, 44],
+        [183, 40, 46],  # custom red instead of tab20's (214, 39, 40)
+        [148, 103, 189],
+        [85, 107, 47],  # custom color instead of tab20's brown (140, 86, 75)
+        [227, 119, 194],
+        [188, 189, 34],
+        [23, 190, 207],
+        # light
+        [174, 199, 232],
+        [255, 187, 120],
+        [152, 223, 138],
+        [255, 152, 150],
+        [197, 176, 213],
+        [196, 156, 148],
+        [247, 182, 210],
+        [219, 219, 141],
+        [158, 218, 229],
+    ],
+    dtype=np.uint8,
+)
 
 
 class _ZoomMode(enum.Enum):
@@ -204,6 +218,11 @@ class MainWindow(QtWidgets.QMainWindow):
     PARALLEL_MARGIN_KEY = "parallel_line_margin_percent"
     PARALLEL_MARGIN_DEFAULT = 100
     _dock_refresh_pending = False
+    # The shape list the docks were last given, and the timer that has them
+    # look at it again once scrolling / zooming has stopped.
+    _dock_shapes: list | None = None
+    _dock_settle_timer: QtCore.QTimer | None = None
+    _DOCK_SETTLE_MS = 200
 
     # File list background color: blue, alpha gradient by mtime (oldest=20, newest=70)
     FILE_COLOR_RGB = (30, 136, 229)
@@ -221,6 +240,8 @@ class MainWindow(QtWidgets.QMainWindow):
     _is_changed: bool = False
     _copied_shapes: list[Shape]
     _zoom_mode: _ZoomMode
+    # Zoom in percent as accumulated by _linear_zoom, with its fraction
+    _zoom_exact: float | None = None
     _zoom_values: dict[str, tuple[_ZoomMode, int]]
     _brightness_contrast_values: dict[str, tuple[int | None, int | None]]
     _prev_opened_dir: str | None
@@ -2164,6 +2185,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._create_update_distribution_dock()
             )
             dock_order[1] = self.update_distribution_dock
+            self._dock_shapes = None  # the new docks have not seen the shapes
         visible_docks = [dock for dock in dock_order if dock.isVisible()]
         if len(visible_docks) < 2:
             visible_docks = dock_order
@@ -2307,33 +2329,36 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._dock_refresh_pending:
             return
         self._dock_refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refreshDockShapes)
+        QtCore.QTimer.singleShot(0, self._runScheduledDockRefresh)
+
+    def _runScheduledDockRefresh(self) -> None:
+        # Nothing to do when a refresh has run since this one was asked for
+        # (the viewport update that follows a new shape list does one): it
+        # showed the state this one would show, and any change made after it
+        # has scheduled a refresh of its own.
+        if self._dock_refresh_pending:
+            self._refreshDockShapes()
 
     def _refreshDockShapes(self) -> None:
         self._dock_refresh_pending = False
-        self.navigator.setShapes(self.canvas.shapes)
-        self.update_distribution.setShapes(self.canvas.shapes)
+        if self._dock_settle_timer is not None:
+            self._dock_settle_timer.stop()
+        shapes = self.canvas.shapes
+        self._dock_shapes = shapes
+        docks = (self.navigator, self.update_distribution)
+        # Both docks draw the same shapes, so one render snapshot serves both.
+        # A hidden dock is not painted; it takes its own when it is shown.
+        snapshot = (
+            shape_render_snapshot(shapes)
+            if any(dock.isVisible() for dock in docks)
+            else None
+        )
+        for dock in docks:
+            dock.setShapes(shapes, snapshot)
 
     def _updateLabelListBackgrounds(self):
         """Update label list item backgrounds based on shape modification status."""
-        cleared = QtGui.QBrush()
-        for row in range(self.labelList._model.rowCount()):
-            item = self.labelList._model.item(row)
-            if item:
-                shape = item.shape()
-                if not shape:
-                    continue
-                brush = (
-                    cleared
-                    if getattr(shape, "modified_at", None)
-                    else self.SHAPE_UNMODIFIED_COLOR
-                )
-                # setBackground always emits itemChanged, which reaches
-                # labelItemChanged -> canvas.setShapeVisible -> a canvas
-                # repaint. With thousands of labels that fires on every edit,
-                # so only touch the rows that actually change.
-                if item.background() != brush:
-                    item.setBackground(brush)
+        self.labelList.markUnmodifiedShapes(self.SHAPE_UNMODIFIED_COLOR)
 
     def setClean(self):
         self._is_changed = False
@@ -2380,6 +2405,8 @@ class MainWindow(QtWidgets.QMainWindow):
         texts = self._ai_text_to_annotation_widget.get_text_prompt().split(",")
 
         model_name: str = self._ai_text_to_annotation_widget.get_model_name()
+        import osam  # not at module level: see _automation/_osam_session.py
+
         model_type = osam.apis.get_model_type_by_name(model_name)
         if not (_is_already_downloaded := model_type.get_size() is not None):
             if not download_ai_model(model_name=model_name, parent=self):
@@ -2845,9 +2872,15 @@ class MainWindow(QtWidgets.QMainWindow):
             prepared.append(((y, x), item, shape, x, y))
         prepared.sort(key=lambda entry: entry[0])  # stable: ties keep order
         model = self.labelList._model
+        set_shape_visible = self.canvas.setShapeVisible
         for _, item, shape, x, y in prepared:
-            model.appendRow(item)
+            # The text (and with it the shape's colours) is set before the
+            # row is in the model: setting it afterwards emits itemChanged
+            # for every row, and all labelItemChanged does with that is tell
+            # the canvas that the shape of a new, checked row is visible.
             self._applyLabelItemText(shape, item, x, y)
+            model.appendRow(item)
+            set_shape_visible(shape, True)
         return True
 
     def _applyLabelItemText(self, shape, label_list_item, x, y) -> None:
@@ -2995,12 +3028,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._addLabelsSorted(shapes):
             for shape in shapes:
                 self.addLabel(shape)
-        # Re-update all shape colors after all labels are added to uniqLabelList
-        # This is necessary because sorted insertion may change label indices
-        self._refresh_all_shape_colors()
+            # Re-update all shape colors after all labels are added to
+            # uniqLabelList. This is necessary because sorted insertion may
+            # change label indices. (_addLabelsSorted registers every label
+            # before it colours the first shape, so it has nothing to redo.)
+            self._refresh_all_shape_colors()
         self.labelList.clearSelection()
         self.labelList.itemSelectionChanged.connect(self._label_selection_changed)
         self.canvas.loadShapes(shapes=shapes, replace=replace)
+        self._scheduleDockShapeRefresh()
         self._recompute_reference_medians()
 
     def _load_shape_dicts(self, shape_dicts: list[ShapeDict]) -> None:
@@ -3849,15 +3885,33 @@ class MainWindow(QtWidgets.QMainWindow):
     def _linear_zoom(
         self, scale_factor: float, pos: QtCore.QPointF | None = None
     ) -> None:
-        """Zoom linearly by multiplying the current zoom by scale_factor."""
+        """Zoom linearly by multiplying the current zoom by scale_factor.
+
+        The zoom shown and applied is a whole percentage, but a pinch or a
+        trackpad scroll arrives as many small factors (1.004, 1.0, 0.997...).
+        The exact product is kept between calls, so the zoom follows the
+        gesture: a factor of 1.0 changes nothing, and factors too small to
+        move a whole percent add up instead of each being forced to a full
+        1% step (which zoomed several times faster than the fingers moved,
+        and zoomed out on a factor of exactly 1.0).
+        """
+        if not scale_factor > 0:  # also rejects NaN
+            return
         current = self.zoomWidget.value()
-        new_value = int(round(current * scale_factor))
-        new_value = max(self.ZOOM_LEVELS[0], min(self.ZOOM_LEVELS[-1], new_value))
+        exact = self._zoom_exact
+        if exact is None or int(round(exact)) != current:
+            # The zoom was set by something else since (spin box, fit, page).
+            exact = float(current)
+        exact = min(self.ZOOM_LEVELS[-1], exact * scale_factor)
+        exact = max(self.ZOOM_LEVELS[0], exact)
+        self._zoom_exact = exact
+        new_value = int(round(exact))
         if new_value == current:
-            # Ensure at least 1% change
-            new_value = current + (1 if scale_factor > 1 else -1)
-            new_value = max(self.ZOOM_LEVELS[0], min(self.ZOOM_LEVELS[-1], new_value))
+            return
         self._zoom_mode = _ZoomMode.MANUAL_ZOOM
+        # One step of a gesture: the canvas may show a stretched picture of
+        # the shapes until the gesture is over (see Canvas.beginZoomStep).
+        self.canvas.beginZoomStep()
         self._set_zoom(value=new_value, pos=pos)
 
     def _updateNavigatorViewport(self):
@@ -3904,9 +3958,27 @@ class MainWindow(QtWidgets.QMainWindow):
         w_ratio = clipped_w / img_w
         h_ratio = clipped_h / img_h
 
-        self.navigator.setViewportRect(x_ratio, y_ratio, w_ratio, h_ratio)
-        self.update_distribution.setViewportRect(x_ratio, y_ratio, w_ratio, h_ratio)
-        self._refreshDockShapes()
+        moved = self.navigator.setViewportRect(x_ratio, y_ratio, w_ratio, h_ratio)
+        moved = (
+            self.update_distribution.setViewportRect(
+                x_ratio, y_ratio, w_ratio, h_ratio
+            )
+            or moved
+        )
+        if self._dock_shapes is not self.canvas.shapes:
+            # The list itself was replaced (page load, undo, redo).
+            self._refreshDockShapes()
+        elif moved:
+            # Scrolling and zooming leave the shapes alone, so the docks only
+            # move their viewport rectangle and reuse the drawn shapes as they
+            # are. Looking at 4000 shapes on every scroll step was a large
+            # part of its cost; do it once the viewport has come to rest.
+            if self._dock_settle_timer is None:
+                self._dock_settle_timer = QtCore.QTimer(self)
+                self._dock_settle_timer.setSingleShot(True)
+                self._dock_settle_timer.setInterval(self._DOCK_SETTLE_MS)
+                self._dock_settle_timer.timeout.connect(self._refreshDockShapes)
+            self._dock_settle_timer.start()
 
     def _onNavigatorViewportChange(self, x_ratio: float, y_ratio: float):
         """Handle click on navigator to move viewport center."""
@@ -3953,6 +4025,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if "line_color" in shape.__dict__:
                     shape.line_color.setAlpha(alpha)
             self.canvas.update()
+            self._scheduleDockShapeRefresh()  # the navigator draws line colours
 
     def _vertex_opacity_changed(self, value: int) -> None:
         """Update opacity for vertices (polygon corners)."""

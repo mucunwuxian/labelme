@@ -157,6 +157,13 @@ class LabelListWidget(QtWidgets.QListView):
         # Text and colour changes leave the shape mapping intact; only the
         # role that stores the shape matters here.
         self._model.dataChanged.connect(self._onShapeDataChanged)
+        # Rows as [item, shape, background mark] for markUnmodifiedShapes.
+        # Dropped with the shape index, and whenever a background is changed
+        # by anything but markUnmodifiedShapes itself.
+        self._background_rows: list[list] | None = None
+        self._background_brush: QtGui.QBrush | None = None
+        self._background_generation = 0
+        self._marking_backgrounds = False
 
     def __len__(self):
         return self._model.rowCount()
@@ -234,10 +241,63 @@ class LabelListWidget(QtWidgets.QListView):
 
     def _invalidateShapeIndex(self, *args):
         self._shape_index = None
+        self._dropBackgroundRows()
+
+    def _dropBackgroundRows(self):
+        self._background_rows = None
+        self._background_generation += 1
 
     def _onShapeDataChanged(self, _first, _last, roles=()):
         if not roles or Qt.UserRole in roles:
             self._invalidateShapeIndex()
+        elif Qt.BackgroundRole in roles and not self._marking_backgrounds:
+            self._dropBackgroundRows()
+
+    def markUnmodifiedShapes(self, brush) -> None:
+        """Give `brush` as background to every row whose shape has never been
+        modified (no modified_at) and clear the background of the others.
+
+        Called after every edit, so it must not cost a round trip into the
+        model per row (with 4000 rows that alone was 15-25 ms): what each row
+        was last given is remembered, and only the rows whose shape changed
+        sides are touched. A row is looked at for real again whenever the
+        rows, their shapes or a background changed by any other means.
+        """
+        brush = QtGui.QBrush(brush)
+        rows = self._background_rows
+        if rows is None or self._background_brush != brush:
+            rows = []
+            for row in range(self._model.rowCount()):
+                item = self._model.item(row)
+                if item is not None:
+                    rows.append([item, item.shape(), None])
+            self._background_brush = brush
+        generation = self._background_generation
+        cleared = QtGui.QBrush()
+        self._marking_backgrounds = True
+        try:
+            for entry in rows:
+                item, shape, mark = entry
+                # also skips a shape without points, as it always has
+                if not shape:
+                    continue
+                unmodified = not getattr(shape, "modified_at", None)
+                if mark is unmodified:
+                    continue
+                wanted = brush if unmodified else cleared
+                # setBackground always emits itemChanged, which reaches
+                # labelItemChanged -> canvas.setShapeVisible -> a canvas
+                # repaint, so only touch the rows that actually change.
+                if item.background() != wanted:
+                    item.setBackground(wanted)
+                entry[2] = unmodified
+        finally:
+            self._marking_backgrounds = False
+        # A slot that changed the model while the loop ran has dropped the
+        # rows; this list must not come back in that case.
+        self._background_rows = (
+            rows if generation == self._background_generation else None
+        )
 
     def itemsByShape(self):
         """shape id -> item (cached; findItemByShape is a scan per call).

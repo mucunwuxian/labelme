@@ -38,6 +38,11 @@ class ShapeDict(TypedDict):
     other_data: dict
 
 
+# A named tuple of types: isinstance(x, int | float) builds the union anew on
+# every call, and this check runs for every coordinate of every point.
+_NUMBER_TYPES = (int, float)
+
+
 def _load_shape_json_obj(shape_json_obj: dict) -> ShapeDict:
     SHAPE_KEYS: set[str] = {
         "label",
@@ -63,7 +68,8 @@ def _load_shape_json_obj(shape_json_obj: dict) -> ShapeDict:
     assert all(
         isinstance(point, list)
         and len(point) == 2
-        and all(isinstance(xy, int | float) for xy in point)
+        and isinstance(point[0], _NUMBER_TYPES)
+        and isinstance(point[1], _NUMBER_TYPES)
         for point in shape_json_obj["points"]
     ), f"points must be list of [x, y]: {shape_json_obj['points']}"
     points: list[list[float]] = shape_json_obj["points"]

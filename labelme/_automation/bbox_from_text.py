@@ -1,9 +1,9 @@
 import json
 import time
+from typing import TYPE_CHECKING
 from typing import Literal
 
 import numpy as np
-import osam
 from loguru import logger
 from numpy.typing import NDArray
 from PyQt5 import QtCore
@@ -12,6 +12,11 @@ from labelme.shape import Shape
 
 from ._osam_session import OsamSession
 from .polygon_from_mask import compute_polygon_from_mask
+
+# osam (with pydantic, requests, bs4...) takes over half a second to import
+# and only the AI tools use it, so it is imported when one of them runs.
+if TYPE_CHECKING:
+    import osam
 
 
 def get_bboxes_from_texts(
@@ -86,6 +91,8 @@ def nms_bboxes(
         max_num_detections,
     )
     logger.debug(f"Input: num_boxes={len(boxes)}")
+    import osam
+
     boxes, scores, labels, indices = osam.apis.non_maximum_suppression(
         boxes=boxes,
         scores=scores_of_all_classes,
