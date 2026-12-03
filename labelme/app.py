@@ -1886,6 +1886,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fit_window = False
         self._zoom_values = {}
         self._brightness_contrast_values = {}
+        #: sub-step wheel movement carried over to the next event, per axis
+        self._scroll_residual: dict[int, float] = {}
         self.scroll_values = {  # type: ignore[var-annotated]
             Qt.Horizontal: {},
             Qt.Vertical: {},
@@ -3720,8 +3722,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def scrollRequest(self, delta, orientation):
         units = -delta * 0.03  # natural scroll (reduced for Wacom compatibility)
         bar = self.scrollBars[orientation]
-        value = bar.value() + bar.singleStep() * units
-        self.setScroll(orientation, value)
+        # setScroll truncates to an int, so movement smaller than one scroll
+        # step used to be thrown away on every event: a slow trackpad gesture
+        # never added up to anything. Carry the remainder to the next one.
+        target = (
+            bar.value()
+            + bar.singleStep() * units
+            + self._scroll_residual.get(orientation, 0.0)
+        )
+        applied = int(target)
+        self.setScroll(orientation, applied)
+        # Measure the remainder against what the scroll bar actually took, so
+        # it cannot pile up while sitting at either end of the range.
+        residual = target - bar.value()
+        self._scroll_residual[orientation] = max(-1.0, min(1.0, residual))
 
     def setScroll(self, orientation, value):
         bar = self.scrollBars[orientation]

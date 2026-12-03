@@ -8,6 +8,7 @@ from .image import img_data_to_pil
 from .image import img_data_to_png_data
 from .image import img_pil_to_data
 from .image import img_qt_to_arr
+from .image import img_qt_to_arr_view
 from .qt import addActions
 from .qt import distance
 from .qt import distancetoline

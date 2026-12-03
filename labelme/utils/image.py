@@ -59,11 +59,38 @@ def img_data_to_png_data(img_data):
             return f.read()
 
 
+def img_qt_to_arr_view(img_qt):
+    """Read-only view on a QImage's pixels, shaped (h, w, depth // 8).
+
+    No copy is made, so the array is only valid while img_qt is alive: the
+    caller has to keep a reference to it. Qt pads every scanline to a 4-byte
+    boundary, so the rows are cut from bytesPerLine() - assuming they are
+    w * depth // 8 wide skewed RGB888 and Grayscale8 images by a few bytes
+    per row. A padded image cannot be viewed as one block, so that case
+    returns an owned array instead.
+    """
+    w, h, d = img_qt.width(), img_qt.height(), img_qt.depth()
+    channels = d // 8
+    bits = img_qt.constBits()
+    # PyQt hands out an unsized pointer; numpy needs to be told how far it goes
+    bits.setsize(
+        img_qt.sizeInBytes()
+        if hasattr(img_qt, "sizeInBytes")
+        else img_qt.byteCount()
+    )
+    buffer = np.frombuffer(bits, dtype=np.uint8)
+    rows = buffer.reshape(h, img_qt.bytesPerLine())
+    return rows[:, : w * channels].reshape(h, w, channels)
+
+
 def img_qt_to_arr(img_qt):
-    w, h, d = img_qt.size().width(), img_qt.size().height(), img_qt.depth()
-    bytes_ = img_qt.bits().asstring(w * h * d // 8)
-    img_arr = np.frombuffer(bytes_, dtype=np.uint8).reshape((h, w, d // 8))
-    return img_arr
+    """Owned uint8 array of a QImage's pixels, shaped (h, w, depth // 8).
+
+    One copy: bits().asstring() used to make one here and every caller that
+    kept the result made a second one. Callers that only read the pixels for
+    as long as the QImage lives can use img_qt_to_arr_view instead.
+    """
+    return np.array(img_qt_to_arr_view(img_qt), copy=True)
 
 
 def apply_exif_orientation(image):

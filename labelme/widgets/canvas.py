@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import math
 import os
+import time
 import ctypes
 import ctypes.util
 from typing import Literal
@@ -457,8 +458,15 @@ class Canvas(QtWidgets.QWidget):
         self._cursor_overlay.show()
         self._cursor_overlay.raise_()
 
-        # Scroll debounce
+        # Wheel scrolling: the deltas are accumulated and forwarded at most
+        # once per _SCROLL_COALESCE_INTERVAL. Dropping the events that landed
+        # inside the interval threw their movement away, so a slow trackpad
+        # gesture could scroll nothing at all.
         self._last_scroll_time = 0.0
+        self._pending_scroll = QPoint(0, 0)
+        self._scroll_flush_timer = QtCore.QTimer(self)
+        self._scroll_flush_timer.setSingleShot(True)
+        self._scroll_flush_timer.timeout.connect(self._flushPendingScroll)
 
     def _updateCursorOverlay(self):
         """Update the cursor overlay widget based on current state."""
@@ -579,10 +587,16 @@ class Canvas(QtWidgets.QWidget):
         if self.pixmap is None or self.pixmap.isNull():
             self._pixmap_hash = None
             self._img_arr_cache = None
+            self._img_arr_image = None
             return
-        img_arr = labelme.utils.img_qt_to_arr(img_qt=self.pixmap.toImage())
+        # The QImage is kept so the array can be a view on its buffer: the
+        # pixels used to be copied twice (once out of Qt, once here), which
+        # is ~96 MB of memcpy for a 4000x3000 page.
+        image = self.pixmap.toImage()
+        img_arr = labelme.utils.img_qt_to_arr_view(image)
+        self._img_arr_image = image
         self._pixmap_hash = self.pixmap.cacheKey()
-        self._img_arr_cache = img_arr.copy() if img_arr.ndim >= 2 else None
+        self._img_arr_cache = img_arr if img_arr.ndim >= 2 else None
 
     def _ensureGrayscaleCache(self) -> None:
         """Luminance map for the magnets, built on first use.
@@ -711,7 +725,12 @@ class Canvas(QtWidgets.QWidget):
         self, points: list[QPointF], point_labels: list[int], shape: Shape
     ) -> None:
         self._ensureImgArrCache()  # _pixmap_hash is used as the AI image id
-        image: np.ndarray = labelme.utils.img_qt_to_arr(img_qt=self.pixmap.toImage())
+        if self._img_arr_cache is None:
+            return
+        # Reuse the cached pixels instead of converting the page a second
+        # time. The copy keeps the inference input independent of the Qt
+        # buffer, and is negligible next to the model run.
+        image: np.ndarray = np.array(self._img_arr_cache, copy=True)
         response: osam.types.GenerateResponse = self._get_osam_session().run(
             image=imgviz.asrgb(image),
             image_id=str(self._pixmap_hash),
@@ -5064,9 +5083,11 @@ class Canvas(QtWidgets.QWidget):
             min_size = 1.167 * min_size
         return min_size
 
-    def wheelEvent(self, a0: QtGui.QWheelEvent) -> None:
-        import time
+    #: how often accumulated wheel movement is forwarded (seconds). The rate
+    #: limit is on the repainting, not on the input: every delta is kept.
+    _SCROLL_COALESCE_INTERVAL = 0.045
 
+    def wheelEvent(self, a0: QtGui.QWheelEvent) -> None:
         mods: Qt.KeyboardModifiers = a0.modifiers()
         delta: QPoint = a0.angleDelta()
         if Qt.ControlModifier == int(mods):
@@ -5074,15 +5095,27 @@ class Canvas(QtWidgets.QWidget):
             # zoom
             self.zoomRequest.emit(delta.y(), a0.posF())
         else:
-            # scroll with debounce (45ms interval)
-            current_time = time.time()
-            if current_time - self._last_scroll_time < 0.045:
-                a0.accept()
-                return
-            self._last_scroll_time = current_time
-            self.scrollRequest.emit(delta.x(), Qt.Horizontal)
-            self.scrollRequest.emit(delta.y(), Qt.Vertical)
+            self._pending_scroll += delta
+            elapsed = time.monotonic() - self._last_scroll_time
+            if elapsed >= self._SCROLL_COALESCE_INTERVAL:
+                self._flushPendingScroll()
+            elif not self._scroll_flush_timer.isActive():
+                # Forward what has piled up when the interval is over, so the
+                # tail of a gesture is not left sitting in the accumulator.
+                remaining = self._SCROLL_COALESCE_INTERVAL - elapsed
+                self._scroll_flush_timer.start(max(1, int(remaining * 1000)))
         a0.accept()
+
+    def _flushPendingScroll(self) -> None:
+        """Forward the accumulated wheel movement, both axes together."""
+        self._scroll_flush_timer.stop()
+        pending = self._pending_scroll
+        self._pending_scroll = QPoint(0, 0)
+        self._last_scroll_time = time.monotonic()
+        if pending.x():
+            self.scrollRequest.emit(pending.x(), Qt.Horizontal)
+        if pending.y():
+            self.scrollRequest.emit(pending.y(), Qt.Vertical)
 
     def event(self, a0: QtCore.QEvent) -> bool:
         """Handle gesture events for pinch-to-zoom on Mac trackpad."""
@@ -5209,6 +5242,7 @@ class Canvas(QtWidgets.QWidget):
         self._grayscale_ready = False
         self._pixmap_hash = None
         self._img_arr_cache = None
+        self._img_arr_image = None
         self._grayscale_cache = None
         if clear_shapes:
             self.shapes = []
@@ -5641,6 +5675,7 @@ class Canvas(QtWidgets.QWidget):
         self.pixmap = QtGui.QPixmap()
         self._pixmap_hash = None
         self._img_arr_cache: np.ndarray | None = None
+        self._img_arr_image = None  # keeps _img_arr_cache's buffer alive
         self._grayscale_cache: np.ndarray | None = None
         self._img_arr_ready = True  # empty pixmap: nothing to build
         self._grayscale_ready = True
